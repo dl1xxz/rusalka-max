@@ -1,8 +1,12 @@
 import os
 import re
 import json
+import asyncio
 import logging
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
+from urllib.parse import urlencode
 
 from aiohttp import web, ClientSession, TCPConnector
 from dotenv import load_dotenv
@@ -33,33 +37,300 @@ YANDEX_ROUTE_URL = "https://yandex.ru/maps/org/rusalochka/241387417775?si=5zprzp
 RULES_PDF_URL = f"{WEBAPP_URL}rules.pdf"
 OFERTA_PDF_URL = f"{WEBAPP_URL}oferta.pdf"
 
+# Старый счётчик (только кнопка «Забронировать»). Новый счётчик ниже его заменяет,
+# старый файл только читается, чтобы в отчёте была видна прежняя цифра.
 STATS_FILE_MAX = "booking_stats_max.json"
 USER_STATES: Dict[str, str] = {}
 
+# --- Статистика для админов ---
+STATS_FILE = os.getenv("STATS_FILE", "bot_stats_max.json")
+# Час (по Москве), в который в группу админов приходят итоги дня. -1 — не присылать.
+STATS_DAILY_HOUR = int(os.getenv("STATS_DAILY_HOUR", "21"))
+# Необязательно: ID админов через запятую — им /stats работает и в личке с ботом.
+ADMIN_USER_IDS = {
+    x.strip() for x in os.getenv("ADMIN_USER_IDS", "").split(",") if x.strip()
+}
+MSK = timezone(timedelta(hours=3))
+STATS_KEEP_DAYS = 90
+# Сколько человек пользовались ботом ДО того, как появился этот учёт
+# (их ID не сохранились, поэтому добавляем числом к общему итогу).
+PREVIOUS_USERS = int(os.getenv("PREVIOUS_USERS", "204"))
+
+STATS_COMMANDS = {"/stats", "stats", "статистика", "/статистика", "admin_stats"}
+USERS_COMMANDS = {"/users", "users", "пользователи", "/пользователи", "admin_users"}
+
+# Ссылки, переходы по которым считаются (кнопка ведёт на /go/<ключ>, бот
+# засчитывает нажатие и перенаправляет на настоящий адрес).
+TRACKED_LINKS: Dict[str, str] = {
+    "webapp": WEBAPP_URL,
+    "booking": BOOKING_URL,
+    "web_book": BOOKING_URL,
+    "reviews_yandex": REVIEWS_YANDEX_URL,
+    "reviews_2gis": REVIEWS_2GIS_URL,
+    "route": YANDEX_ROUTE_URL,
+    "site_rusalo4ka": "https://rusalo4ka.com/",
+    "site_rf": "https://xn--80aaahx7adkc.xn--p1ai/",
+    "pdf_rules": RULES_PDF_URL,
+    "pdf_oferta": OFERTA_PDF_URL,
+}
+
+# Понятные названия кнопок для отчёта
+BUTTON_LABELS: Dict[str, str] = {
+    "start": "▶️ Запуск бота / главное меню",
+    "menu_rooms": "🏡 Список номеров",
+    "menu_book": "📝 Забронировать (меню)",
+    "click_book": "🛎 Забронировать (из карточки номера)",
+    "menu_about": "🌴 О базе",
+    "menu_infra": "🎡 Услуги и сервис",
+    "menu_reviews": "⭐ Отзывы",
+    "menu_faq": "❓ FAQ",
+    "menu_contacts": "📞 Контакты и локация",
+    "menu_feedback": "💬 Задать вопрос администратору",
+    "cancel_feedback": "❌ Отменил вопрос",
+    "feedback_sent": "✉️ Отправил вопрос админам",
+    "text_message": "✍️ Написал текст боту",
+    "faq_checkin": "FAQ: заселение",
+    "faq_checkout": "FAQ: выселение",
+    "faq_no_meals": "FAQ: без питания",
+    "faq_prepayment": "FAQ: предоплата",
+    "faq_refund": "FAQ: возврат предоплаты",
+    "faq_pets": "FAQ: животные",
+    "link_webapp": "📱 Открыл витрину с фото",
+    "link_booking": "🌐 Перешёл на сайт бронирования",
+    "link_web_book": "🌐 Витрина → «Забронировать этот номер»",
+    "link_reviews_yandex": "⭐ Отзывы на Яндекс.Картах",
+    "link_reviews_2gis": "🗺️ Отзывы в 2ГИС",
+    "link_route": "🧭 Маршрут в Яндекс Картах",
+    "link_site_rusalo4ka": "🌐 Сайт rusalo4ka.com",
+    "link_site_rf": "🌐 Сайт русалочка.рф",
+    "link_pdf_rules": "📄 Правила проживания (PDF)",
+    "link_pdf_oferta": "📑 Договор оферты (PDF)",
+}
+
+# Что считается «интересом к бронированию»
+BOOKING_KEYS = ("menu_book", "click_book", "link_booking", "link_web_book")
+
 
 # =====================================================================
-# 2. СЧЕТЧИК ПЕРЕХОДОВ К БРОНИРОВАНИЮ
+# 2. СТАТИСТИКА ДЛЯ АДМИНОВ
 # =====================================================================
-def increment_booking_clicks_max(user_id: str) -> int:
-    data = {"total_clicks": 0, "users": {}}
-    if os.path.exists(STATS_FILE_MAX):
+def _empty_stats() -> Dict[str, Any]:
+    # users:   {user_id: {name, first, last, events}}
+    # actions: {ключ_кнопки: сколько раз за всё время}
+    # days:    {"2026-11-29": {users: [...], new, clicks, actions: {...}}}
+    return {"users": {}, "actions": {}, "days": {}, "last_daily": ""}
+
+
+def load_stats() -> Dict[str, Any]:
+    data = _empty_stats()
+    if os.path.exists(STATS_FILE):
         try:
-            with open(STATS_FILE_MAX, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            pass
+            with open(STATS_FILE, "r", encoding="utf-8") as f:
+                data.update(json.load(f))
+        except Exception as e:
+            logging.error(f"Не удалось прочитать {STATS_FILE}: {e}")
+    return data
 
-    data["total_clicks"] = data.get("total_clicks", 0) + 1
-    u_key = str(user_id) if user_id else "unknown"
-    data["users"][u_key] = data.get("users", {}).get(u_key, 0) + 1
 
+def save_stats() -> None:
+    tmp = STATS_FILE + ".tmp"
     try:
-        with open(STATS_FILE_MAX, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(STATS, f, ensure_ascii=False)
+        os.replace(tmp, STATS_FILE)
     except Exception as e:
-        logging.error(f"Ошибка сохранения статистики МАКС: {e}")
+        logging.error(f"Ошибка сохранения статистики: {e}")
 
-    return data["total_clicks"]
+
+STATS: Dict[str, Any] = load_stats()
+
+
+def _now() -> datetime:
+    return datetime.now(MSK)
+
+
+def _day_key(dt: datetime) -> str:
+    return dt.date().isoformat()
+
+
+def track(user_id: str, name: str = "", key: str = "", is_click: bool = False) -> None:
+    """Записывает, что пользователь что-то сделал в боте."""
+    now = _now()
+    today = _day_key(now)
+    day = STATS["days"].setdefault(
+        today, {"users": [], "new": 0, "clicks": 0, "actions": {}}
+    )
+
+    if user_id:
+        user = STATS["users"].get(user_id)
+        if user is None:
+            user = {"name": name, "first": today, "events": 0}
+            STATS["users"][user_id] = user
+            day["new"] += 1
+        if name and name != "Гость":
+            user["name"] = name
+        user["last"] = now.strftime("%Y-%m-%d %H:%M")
+        user["events"] = user.get("events", 0) + 1
+        if user_id not in day["users"]:
+            day["users"].append(user_id)
+
+    if key:
+        STATS["actions"][key] = STATS["actions"].get(key, 0) + 1
+        day["actions"][key] = day["actions"].get(key, 0) + 1
+    if is_click:
+        day["clicks"] += 1
+
+    # Подневную статистику храним только за последние STATS_KEEP_DAYS дней
+    border = _day_key(now - timedelta(days=STATS_KEEP_DAYS))
+    for d in [d for d in STATS["days"] if d < border]:
+        del STATS["days"][d]
+
+    save_stats()
+
+
+def button_label(key: str) -> str:
+    if key.startswith("view_room_"):
+        room = ROOMS_CATALOG.get(key[len("view_room_"):])
+        return f"🏡 Номер: {room['title']}" if room else key
+    return BUTTON_LABELS.get(key, key)
+
+
+def _period(days: int, offset: int = 0) -> Dict[str, Any]:
+    """Сводка за `days` дней, заканчивая днём (сегодня - offset)."""
+    end = _now() - timedelta(days=offset)
+    users, new, clicks, actions = set(), 0, 0, Counter()
+    for i in range(days):
+        d = STATS["days"].get(_day_key(end - timedelta(days=i)))
+        if not d:
+            continue
+        users.update(d.get("users", []))
+        new += d.get("new", 0)
+        clicks += d.get("clicks", 0)
+        actions.update(d.get("actions", {}))
+    return {"users": len(users), "new": new, "clicks": clicks, "actions": actions}
+
+
+def _period_line(title: str, p: Dict[str, Any]) -> str:
+    return (
+        f"{title}: зашли {p['users']} чел. (новых {p['new']}), "
+        f"нажатий {p['clicks']}"
+    )
+
+
+def _top(actions: Counter, limit: int = 10) -> List[str]:
+    rows = [(k, v) for k, v in actions.most_common() if k != "start"][:limit]
+    if not rows:
+        return ["— пока нет нажатий"]
+    return [f"{i}. {button_label(k)} — {v}" for i, (k, v) in enumerate(rows, 1)]
+
+
+def build_stats_report(title: str = "📊 Статистика бота «Русалочка» (MAX)") -> str:
+    today = _period(1)
+    week = _period(7)
+    month = _period(30)
+    all_actions = Counter(STATS["actions"])
+    booking_week = sum(week["actions"].get(k, 0) for k in BOOKING_KEYS)
+    booking_all = sum(all_actions.get(k, 0) for k in BOOKING_KEYS)
+
+    lines = [
+        title,
+        f"🕒 {_now().strftime('%d.%m.%Y %H:%M')} (МСК)",
+        "",
+        f"👥 Всего пользователей за всё время: {PREVIOUS_USERS + len(STATS['users'])}",
+        "",
+        _period_line("Сегодня", today),
+        _period_line("Вчера", _period(1, offset=1)),
+        _period_line("7 дней", week),
+        _period_line("30 дней", month),
+        "",
+        f"📝 Интерес к бронированию: {booking_week} за 7 дней, {booking_all} всего",
+        "",
+        "🔘 Кнопки сегодня:",
+        *_top(today["actions"], 5),
+        "",
+        "🔘 Популярные кнопки за 7 дней:",
+        *_top(week["actions"]),
+        "",
+        "🔘 За всё время:",
+        *_top(all_actions),
+    ]
+    legacy = get_booking_stats_max().get("total_clicks", 0)
+    if legacy:
+        lines += ["", f"ℹ️ Старый счётчик «Забронировать» (до обновления): {legacy}"]
+    return "\n".join(lines)
+
+
+def build_users_report(limit: int = 20) -> str:
+    users = sorted(
+        STATS["users"].items(),
+        key=lambda kv: kv[1].get("last", ""),
+        reverse=True,
+    )[:limit]
+    if not users:
+        return "👥 Пока никто не заходил в бота."
+    lines = [f"👥 Последние {len(users)} из {len(STATS['users'])} пользователей:", ""]
+    for _, u in users:
+        lines.append(
+            f"• {u.get('name') or 'Без имени'} — был {u.get('last', '?')}, "
+            f"первый раз {u.get('first', '?')}, действий: {u.get('events', 0)}"
+        )
+    return "\n".join(lines)
+
+
+def get_stats_buttons() -> List[List[Dict[str, str]]]:
+    return [
+        [
+            {"text": "🔄 Обновить", "payload": "admin_stats"},
+            {"text": "👥 Кто заходил", "payload": "admin_users"},
+        ]
+    ]
+
+
+def with_tracking(buttons: Optional[List[List[Dict[str, str]]]], user_id: str):
+    """Подменяет ссылки с ключом "track" на /go/<ключ>, чтобы считать переходы."""
+    if not buttons:
+        return buttons
+    result = []
+    for row in buttons:
+        new_row = []
+        for b in row:
+            key = b.get("track")
+            if key in TRACKED_LINKS:
+                query = {"u": user_id} if user_id else {}
+                if b.get("hash"):
+                    query["h"] = b["hash"]
+                url = f"{WEBAPP_URL}go/{key}"
+                if query:
+                    url += "?" + urlencode(query)
+                b = {"text": b["text"], "url": url}
+            new_row.append(b)
+        result.append(new_row)
+    return result
+
+
+async def daily_report_loop() -> None:
+    """Раз в день в заданный час присылает итоги в группу админов."""
+    while True:
+        try:
+            now = _now()
+            if (
+                STATS_DAILY_HOUR >= 0
+                and str(ADMIN_CHAT_ID) not in ("", "0")
+                and now.hour == STATS_DAILY_HOUR
+                and STATS.get("last_daily") != _day_key(now)
+            ):
+                STATS["last_daily"] = _day_key(now)
+                save_stats()
+                await max_bot.send_message(
+                    chat_id=ADMIN_CHAT_ID,
+                    text=build_stats_report("🌙 Итоги дня — бот «Русалочка» (MAX)"),
+                    buttons=get_stats_buttons(),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.error(f"Ошибка ежедневного отчёта: {e}")
+        await asyncio.sleep(60)
 
 
 def get_booking_stats_max() -> dict:
@@ -416,10 +687,11 @@ max_bot = MaxBotClient(BOT_TOKEN, MAX_API_BASE_URL)
 
 # =====================================================================
 # 4. КНОПКИ МЕНЮ МАКС
+# "track": ключ из TRACKED_LINKS — переход по такой ссылке попадёт в статистику
 # =====================================================================
 def get_main_menu_buttons() -> List[List[Dict[str, str]]]:
     return [
-        [{"text": "📱 Витрина с фото номеров (Web)", "url": WEBAPP_URL}],
+        [{"text": "📱 Витрина с фото номеров (Web)", "url": WEBAPP_URL, "track": "webapp"}],
         [
             {"text": "🏡 Список номеров", "payload": "menu_rooms"},
             {"text": "📝 Забронировать", "payload": "menu_book"},
@@ -448,7 +720,7 @@ def get_cancel_buttons() -> List[List[Dict[str, str]]]:
 
 def get_rooms_list_buttons() -> List[List[Dict[str, str]]]:
     buttons = [
-        [{"text": "📱 Открыть фото-витрину всех номеров", "url": WEBAPP_URL}]
+        [{"text": "📱 Открыть фото-витрину всех номеров", "url": WEBAPP_URL, "track": "webapp"}]
     ]
     for key, data in ROOMS_CATALOG.items():
         buttons.append(
@@ -464,6 +736,8 @@ def get_single_room_buttons(room_key: str) -> List[List[Dict[str, str]]]:
             {
                 "text": "📱 Посмотреть все фото номера",
                 "url": f"{WEBAPP_URL}#room-{room_key}",
+                "track": "webapp",
+                "hash": f"room-{room_key}",
             }
         ],
         [{"text": "🛎 Забронировать этот номер", "payload": "click_book"}],
@@ -494,8 +768,8 @@ def get_faq_buttons() -> List[List[Dict[str, str]]]:
                 "payload": "faq_pets",
             }
         ],
-        [{"text": "📄 Правила проживания (PDF)", "url": RULES_PDF_URL}],
-        [{"text": "📑 Договор оферты (PDF)", "url": OFERTA_PDF_URL}],
+        [{"text": "📄 Правила проживания (PDF)", "url": RULES_PDF_URL, "track": "pdf_rules"}],
+        [{"text": "📑 Договор оферты (PDF)", "url": OFERTA_PDF_URL, "track": "pdf_oferta"}],
         [{"text": "💬 Задать свой вопрос", "payload": "menu_feedback"}],
         [{"text": "⬅️ В главное меню", "payload": "menu_root"}],
     ]
@@ -551,14 +825,30 @@ async def handle_webhook(request: web.Request):
         return web.json_response({"status": "ok"})
 
     chat_id_str = str(chat_id) if chat_id else ""
+    is_admin_chat = str(ADMIN_CHAT_ID) not in ("", "0") and chat_id_str == str(ADMIN_CHAT_ID)
+    is_admin_user = bool(user_id_str) and user_id_str in ADMIN_USER_IDS
+    # "/stats@имя_бота" → "/stats"
+    command = action.split("@")[0].strip().lower()
 
     async def reply(msg_text: str, btns: list = None):
         return await max_bot.send_message(
-            chat_id=chat_id, user_id=user_id, text=msg_text, buttons=btns
+            chat_id=chat_id,
+            user_id=user_id,
+            text=msg_text,
+            buttons=with_tracking(btns, user_id_str),
         )
 
+    # 0. СТАТИСТИКА — ТОЛЬКО В ГРУППЕ АДМИНОВ (ИЛИ ЛИЧНО АДМИНАМ ИЗ ADMIN_USER_IDS)
+    if is_admin_chat or is_admin_user:
+        if command in STATS_COMMANDS:
+            await reply(build_stats_report(), get_stats_buttons())
+            return web.json_response({"status": "ok"})
+        if command in USERS_COMMANDS:
+            await reply(build_users_report(), get_stats_buttons())
+            return web.json_response({"status": "ok"})
+
     # 1. ОТВЕТ АДМИНИСТРАТОРА ИЗ ГРУППЫ ПОДДЕРЖКИ (REPLY)
-    if str(ADMIN_CHAT_ID) != "0" and chat_id_str == str(ADMIN_CHAT_ID):
+    if is_admin_chat:
         raw_msg_str = str(message)
         match = re.search(r"#user_(\d+)", raw_msg_str)
         if match and text:
@@ -580,7 +870,23 @@ async def handle_webhook(request: web.Request):
                 await reply(
                     f"⚠️ Не удалось доставить ответ гостю (ID: {target_guest_chat})."
                 )
-            return web.json_response({"status": "ok"})
+        # Обычную переписку админов в группе бот не трогает
+        return web.json_response({"status": "ok"})
+
+    # --- УЧЁТ ДЕЙСТВИЙ ГОСТЯ ДЛЯ СТАТИСТИКИ (админов не считаем) ---
+    if not is_admin_user:
+        is_click = bool(payload)
+        if update_type in ("bot_started", "chat_started") or command in ("/start", "start", "menu_root"):
+            stat_key = "start"
+        elif payload:
+            stat_key = payload
+        elif USER_STATES.get(user_id_str) == "waiting_feedback":
+            stat_key = "cancel_feedback" if text.lower() in ("отмена", "❌ отменить вопрос") else "feedback_sent"
+        elif text:
+            stat_key = "text_message"
+        else:
+            stat_key = ""
+        track(user_id_str, sender_name, stat_key, is_click)
 
     # 2. РЕЖИМ ВВОДА ВОПРОСА ГОСТЕМ
     if USER_STATES.get(user_id_str) == "waiting_feedback":
@@ -609,28 +915,6 @@ async def handle_webhook(request: web.Request):
                 f"#user_{guest_ref}"
             )
             await max_bot.send_message(chat_id=ADMIN_CHAT_ID, text=admin_ticket)
-        return web.json_response({"status": "ok"})
-
-    # 3. ПРОСМОТР СТАТИСТИКИ КЛИКОВ (СТРОГО ТОЛЬКО ДЛЯ АДМИНИСТРАТОРА)
-    if action in ["/stats", "stats", "статистика"]:
-        is_admin = False
-        if str(ADMIN_CHAT_ID) != "0":
-            if chat_id_str == str(ADMIN_CHAT_ID) or user_id_str == str(ADMIN_CHAT_ID):
-                is_admin = True
-
-        if not is_admin:
-            # Обычным пользователям не отвечаем
-            return web.json_response({"status": "ok"})
-
-        stats = get_booking_stats_max()
-        total = stats.get("total_clicks", 0)
-        users_cnt = len(stats.get("users", {}))
-        stats_msg = (
-            f"📊 Статистика кликов «Забронировать» (MAX):\n\n"
-            f"• Всего переходов: {total}\n"
-            f"• Уникальных пользователей: {users_cnt}"
-        )
-        await reply(stats_msg)
         return web.json_response({"status": "ok"})
 
     # 4. МЕНЮ И НАВИГАЦИЯ
@@ -664,11 +948,10 @@ async def handle_webhook(request: web.Request):
             )
         return web.json_response({"status": "ok"})
 
-    # Переход к бронированию из карточки номера (счётчик)
+    # Переход к бронированию из карточки номера
     elif action == "click_book":
-        increment_booking_clicks_max(user_id_str)
         buttons = [
-            [{"text": "🌐 Перейти на сайт базы", "url": BOOKING_URL}],
+            [{"text": "🌐 Перейти на сайт базы", "url": BOOKING_URL, "track": "booking"}],
             [{"text": "⬅️ Назад к номерам", "payload": "menu_rooms"}],
         ]
         await reply(
@@ -677,9 +960,8 @@ async def handle_webhook(request: web.Request):
         )
         return web.json_response({"status": "ok"})
 
-    # Бронирование из главного меню (счётчик)
+    # Бронирование из главного меню
     elif action in ["menu_book", "📝 Забронировать"]:
-        increment_booking_clicks_max(user_id_str)
         book_info = (
             "📝 Онлайн-бронирование номеров\n\n"
             "На нашем официальном сайте вы можете в реальном времени выбрать удобные даты, "
@@ -691,7 +973,7 @@ async def handle_webhook(request: web.Request):
             "• Бесплатная отмена: за 14 дней до заезда"
         )
         buttons = [
-            [{"text": "🌐 Перейти на сайт для бронирования", "url": BOOKING_URL}],
+            [{"text": "🌐 Перейти на сайт для бронирования", "url": BOOKING_URL, "track": "booking"}],
             [{"text": "⬅️ В главное меню", "payload": "menu_root"}],
         ]
         await reply(book_info, buttons)
@@ -728,11 +1010,12 @@ async def handle_webhook(request: web.Request):
             "• https://русалочка.рф"
         )
         buttons = [
-            [{"text": "🌐 rusalo4ka.com", "url": "https://rusalo4ka.com/"}],
+            [{"text": "🌐 rusalo4ka.com", "url": "https://rusalo4ka.com/", "track": "site_rusalo4ka"}],
             [
                 {
                     "text": "🌐 русалочка.рф",
                     "url": "https://xn--80aaahx7adkc.xn--p1ai/",
+                    "track": "site_rf",
                 }
             ],
             [{"text": "⬅️ В главное меню", "payload": "menu_root"}],
@@ -742,8 +1025,8 @@ async def handle_webhook(request: web.Request):
 
     elif action in ["menu_reviews", "⭐ Отзывы"]:
         buttons = [
-            [{"text": "⭐ Отзывы на Яндекс.Картах", "url": REVIEWS_YANDEX_URL}],
-            [{"text": "🗺️ Отзывы в 2ГИС", "url": REVIEWS_2GIS_URL}],
+            [{"text": "⭐ Отзывы на Яндекс.Картах", "url": REVIEWS_YANDEX_URL, "track": "reviews_yandex"}],
+            [{"text": "🗺️ Отзывы в 2ГИС", "url": REVIEWS_2GIS_URL, "track": "reviews_2gis"}],
             [{"text": "⬅️ В главное меню", "payload": "menu_root"}],
         ]
         await reply("⭐ Отзывы наших гостей на онлайн-картах:", buttons)
@@ -758,9 +1041,9 @@ async def handle_webhook(request: web.Request):
             "🌐 Сайты: https://rusalo4ka.com/ | https://русалочка.рф"
         )
         buttons = [
-            [{"text": "🧭 Маршрут в Яндекс Картах", "url": YANDEX_ROUTE_URL}],
-            [{"text": "📄 Правила проживания (PDF)", "url": RULES_PDF_URL}],
-            [{"text": "📑 Договор оферты (PDF)", "url": OFERTA_PDF_URL}],
+            [{"text": "🧭 Маршрут в Яндекс Картах", "url": YANDEX_ROUTE_URL, "track": "route"}],
+            [{"text": "📄 Правила проживания (PDF)", "url": RULES_PDF_URL, "track": "pdf_rules"}],
+            [{"text": "📑 Договор оферты (PDF)", "url": OFERTA_PDF_URL, "track": "pdf_oferta"}],
             [{"text": "💬 Задать вопрос в чате", "payload": "menu_feedback"}],
             [{"text": "⬅️ В главное меню", "payload": "menu_root"}],
         ]
@@ -781,7 +1064,6 @@ async def handle_webhook(request: web.Request):
         await reply(ans, [[{"text": "⬅️ Назад в FAQ", "payload": "menu_faq"}]])
         return web.json_response({"status": "ok"})
 
-    # НОВЫЙ ПУНКТ FAQ: Можно ли без питания?
     elif action == "faq_no_meals":
         ans = (
             "Можно ли без питания?\n\n"
@@ -812,8 +1094,8 @@ async def handle_webhook(request: web.Request):
             "📄 Ознакомьтесь с официальными документами по ссылкам ниже:"
         )
         buttons = [
-            [{"text": "📄 Правила проживания (PDF)", "url": RULES_PDF_URL}],
-            [{"text": "📑 Договор оферты (PDF)", "url": OFERTA_PDF_URL}],
+            [{"text": "📄 Правила проживания (PDF)", "url": RULES_PDF_URL, "track": "pdf_rules"}],
+            [{"text": "📑 Договор оферты (PDF)", "url": OFERTA_PDF_URL, "track": "pdf_oferta"}],
             [{"text": "⬅️ Назад в FAQ", "payload": "menu_faq"}],
         ]
         await reply(ans, buttons)
@@ -846,6 +1128,24 @@ async def handle_webhook(request: web.Request):
         return web.json_response({"status": "ok"})
 
     return web.json_response({"status": "ok"})
+
+
+# =====================================================================
+# 5.1 СЧЁТЧИК ПЕРЕХОДОВ ПО ССЫЛКАМ: /go/<ключ>?u=<user_id>&h=<якорь>
+# =====================================================================
+async def handle_go(request: web.Request):
+    key = request.match_info.get("key", "")
+    target = TRACKED_LINKS.get(key)
+    if not target:
+        raise web.HTTPNotFound()
+
+    uid = request.query.get("u", "")
+    track(uid if uid.isdigit() else "", "", f"link_{key}", is_click=True)
+
+    anchor = request.query.get("h", "")
+    if anchor and re.fullmatch(r"[\w-]+", anchor):
+        target = f"{target}#{anchor}"
+    raise web.HTTPFound(target)
 
 
 # =====================================================================
@@ -885,7 +1185,7 @@ async def handle_get(request: web.Request):
                     <span class="price">{room['price']}</span>
                 </div>
                 <pre class="room-desc">{room['description']}</pre>
-                <a href="{BOOKING_URL}" target="_blank" class="book-btn">Забронировать этот номер</a>
+                <a href="/go/web_book" target="_blank" class="book-btn">Забронировать этот номер</a>
             </div>
         </div>
         """
@@ -1080,16 +1380,25 @@ async def on_startup(app_instance: web.Application):
     await max_bot.get_me()
     logging.info(f"Регистрируем подписку на Webhook: {WEBHOOK_URL}...")
     await max_bot.setup_subscription(WEBHOOK_URL)
+    app_instance["daily_report"] = asyncio.create_task(daily_report_loop())
+
+
+async def on_cleanup(app_instance: web.Application):
+    task = app_instance.get("daily_report")
+    if task:
+        task.cancel()
 
 
 app = web.Application()
 app.on_startup.append(on_startup)
+app.on_cleanup.append(on_cleanup)
 
 os.makedirs("images", exist_ok=True)
 app.router.add_static("/images", path="images", name="images")
 
 app.router.add_get("/rules.pdf", handle_rules_pdf)
 app.router.add_get("/oferta.pdf", handle_oferta_pdf)
+app.router.add_get("/go/{key}", handle_go)
 
 app.router.add_get("/", handle_get)
 app.router.add_post("/", handle_webhook)
