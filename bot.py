@@ -279,10 +279,7 @@ def build_users_report(limit: int = 20) -> str:
 
 def get_stats_buttons() -> List[List[Dict[str, str]]]:
     return [
-        [
-            {"text": "🔄 Обновить", "payload": "admin_stats"},
-            {"text": "👥 Кто заходил", "payload": "admin_users"},
-        ]
+        [{"text": "🔄 Обновить", "payload": "admin_stats"}]
     ]
 
 
